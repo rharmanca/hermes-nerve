@@ -603,8 +603,12 @@ def requested_paths(user_message: str) -> tuple[str, ...]:
         return ()
     seen: list[str] = []
     # Paths quoted by a skill body, cron preamble or runtime receipt are not
-    # targets the owner asked to change.
-    cleaned = owner_instruction(user_message)
+    # targets the owner asked to change. Neither are paths in a prohibition
+    # list or section ("Never: edit config.yaml"): counting one as the only
+    # target makes every edit to the real target look like no progress.
+    # Verification keeps prohibition text, because "Do not: skip the tests"
+    # still asks for tests.
+    cleaned = _drop_prohibition_lists(owner_instruction(user_message))
     # Uploaded instruction documents are inputs, not output edit targets.
     # Strip only transport-envelope lines; keep explicit paths in the task body.
     attachment_header = r"(?m)^\[The user sent a text document: [^\r\n]*\]\r?$"

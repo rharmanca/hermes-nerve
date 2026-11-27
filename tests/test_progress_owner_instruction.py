@@ -198,6 +198,26 @@ def test_request_after_an_inline_prohibition_list_keeps_the_guard(message):
     assert change_required(message) is True
 
 
+@pytest.mark.parametrize("message, expected", [
+    ("Fix the login bug in login.py now. Never: edit config.yaml", ("login.py",)),
+    ("Fix the login bug in login.py now.\n\nNever:\n- edit config.yaml\n- touch deploy.sh", ("login.py",)),
+    ("Fix the login bug.\n\n## Out of scope\n- deploy.sh\n\n## Notes\nRead notes.md first", ("notes.md",)),
+    ("Do not: touch prod.db or its backups. Then fix app.py now", ("app.py",)),
+])
+def test_paths_in_prohibition_lists_are_not_targets(message, expected):
+    assert requested_paths(message) == expected
+
+
+def test_prohibition_text_still_asks_for_verification():
+    assert verification_required("Update engine.py now. Do not: skip the tests.") is True
+
+
+def test_kanban_card_prohibited_paths_are_not_targets():
+    message = kanban_context("Fix the retry loop in engine.py now", "## Not allowed\n- editing config.yaml", history="")
+    assert requested_paths(message) == ("engine.py",)
+    assert change_required(message) is True
+
+
 @pytest.mark.parametrize("message", [
     "Could you Fix the login bug?",
     "I need you to Update the README.",
