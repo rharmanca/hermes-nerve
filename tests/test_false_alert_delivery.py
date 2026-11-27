@@ -129,6 +129,45 @@ class FalseAlertDeliveryTests(unittest.TestCase):
             self.assertNotIn("failure", out["router"]["reasons"], command)
         self.assertEqual(system.status(turn_id="t1")["failure_episodes"], 0)
 
+    def test_exit_label_is_not_trusted_for_a_multi_segment_command(self):
+        # Hermes labels the exit by the command's last segment; the failure can
+        # sit in an earlier one.
+        for command in (
+            "pytest -q && grep -c passed out.txt",
+            "make; test -f build/app",
+            "python app.py | grep ERROR",
+            "cd src\ngrep -n needle app.py",
+        ):
+            with self.subTest(command=command):
+                system = self.make_system()
+                self.observe(
+                    system, "c1", "terminal", {"command": command}, status="error",
+                    result=terminal_result(exit_code=1, meaning="No matches found (not an error)"),
+                    error_message="exit 1",
+                )
+                self.assertEqual(system.status(turn_id="t1")["failure_episodes"], 1)
+
+    def test_saved_original_status_belongs_to_its_own_session(self):
+        system = self.make_system()
+        # Another session's transformed result used the same tool-call id.
+        system._remember_transformed_original("s2", "c1", "ok", "")
+        blocked = "BLOCKED: execute_code is not allowed in an unattended session"
+        self.observe(
+            system, "c1", "execute_code", {"code": "print(1)"}, status="error",
+            result=blocked + "\n\n<JEV_NERVOUS_SYSTEM>\n{}\n</JEV_NERVOUS_SYSTEM>", error_message=blocked,
+        )
+        self.assertEqual(system.status(turn_id="t1")["failure_episodes"], 1)
+
+    def test_saved_original_applies_only_to_a_result_that_carries_the_block(self):
+        system = self.make_system()
+        system._remember_transformed_original("s1", "c1", "ok", "")
+        blocked = "BLOCKED: execute_code is not allowed in an unattended session"
+        self.observe(
+            system, "c1", "execute_code", {"code": "print(1)"}, status="error",
+            result=blocked, error_message=blocked,
+        )
+        self.assertEqual(system.status(turn_id="t1")["failure_episodes"], 1)
+
     def test_real_nonzero_exit_is_still_a_failure(self):
         system = self.make_system()
         self.observe(
@@ -254,18 +293,29 @@ class ClassifierBoundaryTests(unittest.TestCase):
         self.assertTrue(nervous.harness_hook_timeout("error", json.dumps({"error": HOOK_TIMEOUT}), ""))
         self.assertFalse(nervous.harness_hook_timeout("ok", "log line: " + HOOK_TIMEOUT, ""))
         self.assertFalse(nervous.harness_hook_timeout("blocked", "BLOCKED: approval required", ""))
+        # Only Hermes's exact refusal counts, not output that quotes or wraps it.
+        self.assertFalse(nervous.harness_hook_timeout("error", "grep hit: " + HOOK_TIMEOUT, "exit 1"))
+        self.assertFalse(nervous.harness_hook_timeout("error", json.dumps({"error": "sync failed: " + HOOK_TIMEOUT}), ""))
+        self.assertFalse(nervous.harness_hook_timeout(
+            "error", "", "post_tool_call plugin callback timed out or is still running"
+        ))
 
     def test_informational_exit(self):
+        grep = "grep -n needle src/app.py"
         grep_no_match = terminal_result(exit_code=1, meaning="No matches found (not an error)")
-        self.assertTrue(nervous.informational_exit("terminal", grep_no_match))
-        self.assertFalse(nervous.informational_exit("execute_code", grep_no_match))
-        self.assertFalse(nervous.informational_exit("terminal", terminal_result(exit_code=2)))
+        self.assertTrue(nervous.informational_exit("terminal", grep_no_match, grep))
+        self.assertFalse(nervous.informational_exit("terminal", grep_no_match), "unknown command")
+        self.assertFalse(nervous.informational_exit("terminal", grep_no_match, "pytest -q && " + grep))
+        self.assertFalse(nervous.informational_exit("execute_code", grep_no_match, grep))
+        self.assertFalse(nervous.informational_exit("terminal", terminal_result(exit_code=2), grep))
         self.assertFalse(nervous.informational_exit(
-            "terminal", terminal_result(exit_code=1, meaning="Some directories were inaccessible (partial results may still be valid)")
+            "terminal",
+            terminal_result(exit_code=1, meaning="Some directories were inaccessible (partial results may still be valid)"),
+            "find / -name app.py",
         ))
-        self.assertFalse(nervous.informational_exit("terminal", "not json"))
+        self.assertFalse(nervous.informational_exit("terminal", "not json", grep))
         errored = json.dumps({"output": "", "exit_code": 1, "error": "boom", "exit_code_meaning": "No matches found (not an error)"})
-        self.assertFalse(nervous.informational_exit("terminal", errored))
+        self.assertFalse(nervous.informational_exit("terminal", errored, grep))
 
 
 if __name__ == "__main__":

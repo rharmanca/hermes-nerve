@@ -174,35 +174,63 @@ _CONTRADICTION_TOKENS = ("unexpected", "contradict", "mismatch", "failed", "fail
 # Hermes refuses a tool call itself (fail-closed) when a plugin's pre_tool_call
 # callback overruns its time limit (hermes_cli/plugins_dispatch.py). The tool
 # never ran, so the refusal says nothing about the action that was proposed.
-_HARNESS_HOOK_TIMEOUT_MARKER = "plugin callback timed out or is still running"
+# The refusal is exactly this message (hermes_cli/plugins_dispatch.py
+# _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE), returned as the result {"error": <message>}.
+_HARNESS_HOOK_TIMEOUT_MESSAGE = "pre_tool_call plugin callback timed out or is still running"
 # Nerve's own challenge block, appended to a tool result by inject_challenge().
+_NERVE_BLOCK_MARKER = "<JEV_NERVOUS_SYSTEM>"
 _NERVE_BLOCK_RE = re.compile(r"\s*<JEV_NERVOUS_SYSTEM>.*?</JEV_NERVOUS_SYSTEM>", re.S)
 _TRANSFORMED_ORIGINALS_MAX = 512
+# Hermes derives exit_code_meaning from the last segment of a command (it splits
+# on `|`, `||`, `&&` and `;`, and not on newlines), but the failure can sit in an
+# earlier one: `pytest -q && grep -c ok out.txt` exits with pytest's 1 labelled
+# "No matches found", `make; test -f app` hides the build failure, and
+# `python app.py | grep ERROR` hides a crash. Trust the label only for a command
+# that is a single segment.
+_COMMAND_SEGMENT_SEPARATOR_RE = re.compile(r"[|;\n]|&&")
 
 
 def strip_nerve_blocks(result: str) -> str:
     """Remove challenge blocks Nerve itself appended to a tool result."""
-    if "<JEV_NERVOUS_SYSTEM>" not in result:
+    if _NERVE_BLOCK_MARKER not in result:
         return result
     return _NERVE_BLOCK_RE.sub("", result)
 
 
 def harness_hook_timeout(status: str, result: str, error_message: str) -> bool:
-    """True when Hermes refused the call because a plugin hook overran its time limit."""
+    """True when Hermes refused the call because a plugin hook overran its time limit.
+
+    Only Hermes's own refusal counts: an error message that is exactly the
+    refusal, or a result whose ``error`` is exactly the refusal. A failing tool
+    whose output merely quotes that log line is still a failure.
+    """
     if str(status or "").strip().lower() not in _FAILURE_STATUSES and not error_message:
         return False
-    text = (str(error_message or "") + " " + str(result or "")[:500]).lower()
-    return _HARNESS_HOOK_TIMEOUT_MARKER in text
+    if str(error_message or "").strip() == _HARNESS_HOOK_TIMEOUT_MESSAGE:
+        return True
+    text = str(result or "").strip()
+    if not text.startswith("{") or _HARNESS_HOOK_TIMEOUT_MESSAGE not in text:
+        return False
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(data, dict) and str(data.get("error") or "").strip() == _HARNESS_HOOK_TIMEOUT_MESSAGE
 
 
-def informational_exit(tool_name: str, result: str) -> bool:
+def informational_exit(tool_name: str, result: str, command: str | None = None) -> bool:
     """True when the terminal tool reports a non-zero exit that Hermes marks "not an error".
 
     Hermes annotates such exits (grep/rg found no matches, diff found differences,
     test evaluated false) with ``exit_code_meaning``, while its generic failure
-    detector still reports the result as an error.
+    detector still reports the result as an error. The label describes the
+    command's last segment, so it is trusted only for a single-segment command;
+    an unknown command is not trusted.
     """
     if str(tool_name or "").strip().lower() != "terminal":
+        return False
+    command = str(command or "").strip()
+    if not command or _COMMAND_SEGMENT_SEPARATOR_RE.search(command):
         return False
     text = str(result or "").strip()
     if not text.startswith("{") or "exit_code_meaning" not in text:
@@ -216,13 +244,16 @@ def informational_exit(tool_name: str, result: str) -> bool:
     return "not an error" in str(data.get("exit_code_meaning") or "").lower()
 
 
-def observed_failure(tool_name: str, status: str, result: str, error_message: str) -> bool:
+def observed_failure(
+    tool_name: str, status: str, result: str, error_message: str, args: dict[str, Any] | None = None
+) -> bool:
     """Whether a tool result shows that the action itself failed."""
     if str(status or "").strip().lower() not in _FAILURE_STATUSES and not error_message:
         return False
     if harness_hook_timeout(status, result, error_message):
         return False
-    return not informational_exit(tool_name, result)
+    command = args.get("command") if isinstance(args, dict) else None
+    return not informational_exit(tool_name, result, command if isinstance(command, str) else None)
 
 
 @dataclass
@@ -386,7 +417,7 @@ class NervousSystem:
         self._external_write_re = compile_external_write_patterns(None)
         # tool_call_id -> (status, error_message) Hermes derived for a result
         # before inject_challenge() appended a challenge block to it.
-        self._transformed_originals: dict[str, tuple[str, str]] = {}
+        self._transformed_originals: dict[tuple[str, str], tuple[str, str]] = {}
 
     def configure(self, **kwargs: Any) -> None:
         with self._lock:
@@ -1114,14 +1145,19 @@ class NervousSystem:
         result = str(kwargs.get("result") or "")
         error_message = str(kwargs.get("error_message") or "")
         event_id = str(kwargs.get("tool_call_id") or uuid.uuid4().hex)
-        original = self._take_transformed_original(str(kwargs.get("tool_call_id") or ""))
-        if original is not None:
+        if _NERVE_BLOCK_MARKER in result:
             # Hermes's sequential executor reports post_tool_call with the result
             # *after* transform_tool_result, i.e. with Nerve's own challenge block
             # appended (which also breaks JSON parsing of the result). Judge the
             # action by the fields Hermes derived from the untransformed result.
-            status, error_message = original
-        result = strip_nerve_blocks(result)
+            # Only a result that carries the block is restored, so an entry left
+            # by a path that runs post_tool_call first can never mask a later call.
+            original = self._take_transformed_original(
+                str(kwargs.get("session_id") or ""), str(kwargs.get("tool_call_id") or "")
+            )
+            if original is not None:
+                status, error_message = original
+            result = strip_nerve_blocks(result)
         if harness_hook_timeout(status, result, error_message):
             # The tool never ran; this is a harness event, not a tool failure, so it
             # must not open a failure episode, spend progress budget or raise a challenge.
@@ -1141,7 +1177,7 @@ class NervousSystem:
                 "origin_tool": tool_name,
                 "origin_event_id": event_id,
             }
-        is_failure = observed_failure(tool_name, status, result, error_message)
+        is_failure = observed_failure(tool_name, status, result, error_message, args)
         if not is_failure and (status.strip().lower() in _FAILURE_STATUSES or error_message):
             # e.g. grep/rg exit 1 "no matches (not an error)": an informative result.
             status, error_message = "ok", ""
@@ -1764,19 +1800,24 @@ class NervousSystem:
                 return challenge.as_dict()
         return None
 
-    def _remember_transformed_original(self, tool_call_id: str, status: str, error_message: str) -> None:
+    def _remember_transformed_original(
+        self, session_id: str, tool_call_id: str, status: str, error_message: str
+    ) -> None:
         if not tool_call_id:
             return
+        key = (session_id, tool_call_id)
         with self._lock:
-            self._transformed_originals[tool_call_id] = (status, error_message)
+            # Re-insert so eviction stays oldest-first when a call id is reused.
+            self._transformed_originals.pop(key, None)
+            self._transformed_originals[key] = (status, error_message)
             while len(self._transformed_originals) > _TRANSFORMED_ORIGINALS_MAX:
                 self._transformed_originals.pop(next(iter(self._transformed_originals)))
 
-    def _take_transformed_original(self, tool_call_id: str) -> tuple[str, str] | None:
+    def _take_transformed_original(self, session_id: str, tool_call_id: str) -> tuple[str, str] | None:
         if not tool_call_id:
             return None
         with self._lock:
-            return self._transformed_originals.pop(tool_call_id, None)
+            return self._transformed_originals.pop((session_id, tool_call_id), None)
 
     def inject_challenge(
         self,
@@ -1796,7 +1837,7 @@ class NervousSystem:
                 "tool_call_id": tool_call_id,
                 "tool_name": tool_name,
                 "args": args if isinstance(args, dict) else {},
-                "failed": observed_failure(tool_name, status, str(result), error_message),
+                "failed": observed_failure(tool_name, status, str(result), error_message, args),
             }
         challenge = self.pop_challenge(turn_id=turn_id, session_id=session_id, current=current)
         if challenge is None or self._config.mode == "shadow":
@@ -1831,7 +1872,7 @@ class NervousSystem:
             "instruction": instruction,
             **challenge,
         }
-        self._remember_transformed_original(tool_call_id, status, error_message)
+        self._remember_transformed_original(session_id, tool_call_id, status, error_message)
         return str(result) + "\n\n<JEV_NERVOUS_SYSTEM>\n" + json.dumps(payload, sort_keys=True) + "\n</JEV_NERVOUS_SYSTEM>"
 
     def completion_gate(self, **kwargs: Any) -> dict[str, str] | None:

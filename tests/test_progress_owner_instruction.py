@@ -190,6 +190,25 @@ def test_instruction_beside_a_prohibition_list_keeps_the_guard():
 
 
 @pytest.mark.parametrize("message", [
+    "Do not: touch prod. Fix app.py",
+    "Review the board. **Do not:** edit tickets. Then update the docs for the new flag.",
+    "Never: restart services! Patch the parser in engine.py.",
+])
+def test_request_after_an_inline_prohibition_list_keeps_the_guard(message):
+    assert change_required(message) is True
+
+
+@pytest.mark.parametrize("message", [
+    "Could you Fix the login bug?",
+    "I need you to Update the README.",
+    "Re-implement the parser in parser.py.",
+    "Please re-edit the summary section.",
+])
+def test_capitalised_and_re_prefixed_requests_keep_the_guard(message):
+    assert change_required(message) is True
+
+
+@pytest.mark.parametrize("message", [
     "Audit the hermes-webui-update skill and list its steps.",
     "Mark each item KEEP-AS-PATCH, DROP or UPSTREAM and explain why.",
     "Read tests/test_fix_retry.py and summarise it.",

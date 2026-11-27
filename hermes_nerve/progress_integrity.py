@@ -423,6 +423,8 @@ _CLI_SUBCOMMAND_RE = re.compile(
 )
 _JOINED_TOKEN_RE = re.compile(r"(?:~|\.{1,2})?/?[A-Za-z0-9]+(?:[-_./\\][A-Za-z0-9]+)+/?")
 _PLAIN_ALTERNATIVES_RE = re.compile(r"[A-Za-z]+(?:/[A-Za-z]+)+")
+# "Re-implement the parser" is a request, not an identifier.
+_RE_PREFIXED_CHANGE_RE = re.compile(rf"re-(?:{_CHANGE_WORDS})", re.IGNORECASE)
 # A prohibition heading opens a line or follows a sentence end; the rest of the
 # line is the list ("5. Never: ...", "Review it. **Do not:** edit ...").
 _PROHIBITION_HEAD_RE = re.compile(
@@ -453,6 +455,7 @@ _PROHIBITION_SECTION_RE = re.compile(
     re.IGNORECASE,
 )
 _BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+_SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
 _TIGHT_NEGATION_RE = re.compile(
     rf"(?:\b(?:never|not|no|nor|without|cannot)\b|n[’']t\b|\bno\s+need\s+to\b)"
     rf"\s+(?:(?:yet|ever|again|even|just|actually|really|need\s+to|have\s+to|try\s+to)\s+)*"
@@ -464,7 +467,8 @@ _TIGHT_NEGATION_RE = re.compile(
 
 def _drop_joined_token(match: re.Match[str]) -> str:
     token = match.group(0)
-    return token if _PLAIN_ALTERNATIVES_RE.fullmatch(token) else " "
+    keep = _PLAIN_ALTERNATIVES_RE.fullmatch(token) or _RE_PREFIXED_CHANGE_RE.fullmatch(token)
+    return token if keep else " "
 
 
 def _drop_prohibition_lists(text: str) -> str:
@@ -478,9 +482,13 @@ def _drop_prohibition_lists(text: str) -> str:
             continue
         head = _PROHIBITION_HEAD_RE.search(line)
         if head:
-            kept.append(line[:head.start()])
-            # "Never:" alone introduces a bullet list; "Never: a, b" is the list.
-            in_list = not head.group("rest").strip()
+            rest = head.group("rest")
+            # "Never: a, b" is the list and ends with its sentence, so in
+            # "Do not: touch prod. Fix app.py" the request after it still counts.
+            after = _SENTENCE_BREAK_RE.split(rest, maxsplit=1)
+            kept.append(line[:head.start()] + (" " + after[1] if len(after) > 1 else ""))
+            # "Never:" alone introduces a bullet list.
+            in_list = not rest.strip()
             continue
         if in_list and _BULLET_LINE_RE.match(line):
             continue
@@ -500,7 +508,9 @@ def _instruction_prose(text: str) -> str:
 
 _CLAUSE_OPENERS = frozenset(".!?:;\"'“‘([{-*•>#|—–")
 _CLAUSE_LEAD_WORD_RE = re.compile(
-    r"\b(?:please|pls|kindly|then|and|also|now|first|next|finally|just|so|or)\s*$", re.IGNORECASE
+    r"\b(?:please|pls|kindly|then|and|also|now|first|next|finally|just|so|or"
+    r"|(?:could|can|would|will)\s+you|you\s+to)\s*$",
+    re.IGNORECASE,
 )
 
 
