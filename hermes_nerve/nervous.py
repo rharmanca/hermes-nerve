@@ -169,6 +169,62 @@ def _deterministic_failure_reason(status: str, result: str, error_message: str) 
     return ""
 
 
+_FAILURE_STATUSES = frozenset({"error", "failed", "blocked", "failure"})
+_CONTRADICTION_TOKENS = ("unexpected", "contradict", "mismatch", "failed", "failure", "error", "not found", "denied")
+# Hermes refuses a tool call itself (fail-closed) when a plugin's pre_tool_call
+# callback overruns its time limit (hermes_cli/plugins_dispatch.py). The tool
+# never ran, so the refusal says nothing about the action that was proposed.
+_HARNESS_HOOK_TIMEOUT_MARKER = "plugin callback timed out or is still running"
+# Nerve's own challenge block, appended to a tool result by inject_challenge().
+_NERVE_BLOCK_RE = re.compile(r"\s*<JEV_NERVOUS_SYSTEM>.*?</JEV_NERVOUS_SYSTEM>", re.S)
+_TRANSFORMED_ORIGINALS_MAX = 512
+
+
+def strip_nerve_blocks(result: str) -> str:
+    """Remove challenge blocks Nerve itself appended to a tool result."""
+    if "<JEV_NERVOUS_SYSTEM>" not in result:
+        return result
+    return _NERVE_BLOCK_RE.sub("", result)
+
+
+def harness_hook_timeout(status: str, result: str, error_message: str) -> bool:
+    """True when Hermes refused the call because a plugin hook overran its time limit."""
+    if str(status or "").strip().lower() not in _FAILURE_STATUSES and not error_message:
+        return False
+    text = (str(error_message or "") + " " + str(result or "")[:500]).lower()
+    return _HARNESS_HOOK_TIMEOUT_MARKER in text
+
+
+def informational_exit(tool_name: str, result: str) -> bool:
+    """True when the terminal tool reports a non-zero exit that Hermes marks "not an error".
+
+    Hermes annotates such exits (grep/rg found no matches, diff found differences,
+    test evaluated false) with ``exit_code_meaning``, while its generic failure
+    detector still reports the result as an error.
+    """
+    if str(tool_name or "").strip().lower() != "terminal":
+        return False
+    text = str(result or "").strip()
+    if not text.startswith("{") or "exit_code_meaning" not in text:
+        return False
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(data, dict) or data.get("error"):
+        return False
+    return "not an error" in str(data.get("exit_code_meaning") or "").lower()
+
+
+def observed_failure(tool_name: str, status: str, result: str, error_message: str) -> bool:
+    """Whether a tool result shows that the action itself failed."""
+    if str(status or "").strip().lower() not in _FAILURE_STATUSES and not error_message:
+        return False
+    if harness_hook_timeout(status, result, error_message):
+        return False
+    return not informational_exit(tool_name, result)
+
+
 @dataclass
 class NervousConfig:
     enabled: bool = True
@@ -204,6 +260,10 @@ class Challenge:
     reason: str
     created_at: str
     stale: bool = False
+    # Fingerprint of the tool action the challenge is about ("" = not tied to
+    # one action). Used only to judge whether a late challenge still applies;
+    # deliberately kept out of the model-facing payload.
+    action_fingerprint: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -324,6 +384,9 @@ class NervousSystem:
         self._historical_model = HistoricalOutcomeModel(self._outcomes, self._config.local_learning_min_samples)
         self._policy_memory: PolicyMemory | None = None
         self._external_write_re = compile_external_write_patterns(None)
+        # tool_call_id -> (status, error_message) Hermes derived for a result
+        # before inject_challenge() appended a challenge block to it.
+        self._transformed_originals: dict[str, tuple[str, str]] = {}
 
     def configure(self, **kwargs: Any) -> None:
         with self._lock:
@@ -747,6 +810,7 @@ class NervousSystem:
             probabilities={"REPLAN": 1.0},
             reason=challenge_reason,
             created_at=self._now(),
+            action_fingerprint=episode.action_fingerprint,
         )
         state.pending_challenges.append(challenge)
         state.challenge_count += 1
@@ -1047,15 +1111,47 @@ class NervousSystem:
                 "origin_tool": tool_name,
                 "origin_event_id": event_id,
             }
-        risk, risk_reasons = infer_tool_risk(tool_name, status)
         result = str(kwargs.get("result") or "")
         error_message = str(kwargs.get("error_message") or "")
-        is_failure = status.lower() in {"error", "failed", "blocked", "failure"} or bool(error_message)
-        contradiction = any(token in (result + " " + error_message).lower() for token in (
-            "unexpected", "contradict", "mismatch", "failed", "failure", "error", "not found", "denied"
-        ))
-        event_type = "FAILURE" if is_failure else "TOOL_RESULT"
         event_id = str(kwargs.get("tool_call_id") or uuid.uuid4().hex)
+        original = self._take_transformed_original(str(kwargs.get("tool_call_id") or ""))
+        if original is not None:
+            # Hermes's sequential executor reports post_tool_call with the result
+            # *after* transform_tool_result, i.e. with Nerve's own challenge block
+            # appended (which also breaks JSON parsing of the result). Judge the
+            # action by the fields Hermes derived from the untransformed result.
+            status, error_message = original
+        result = strip_nerve_blocks(result)
+        if harness_hook_timeout(status, result, error_message):
+            # The tool never ran; this is a harness event, not a tool failure, so it
+            # must not open a failure episode, spend progress budget or raise a challenge.
+            with self._lock:
+                self._metrics["harness_hook_timeouts"] += 1
+            self._log("harness_hook_timeout", {
+                "event_id": event_id,
+                "turn_id": kwargs.get("turn_id"),
+                "session_id": kwargs.get("session_id"),
+                "origin_tool": tool_name,
+                "status": status,
+            })
+            return {
+                "accepted": True,
+                "forwarded": False,
+                "reason": "harness-hook-timeout",
+                "origin_tool": tool_name,
+                "origin_event_id": event_id,
+            }
+        is_failure = observed_failure(tool_name, status, result, error_message)
+        if not is_failure and (status.strip().lower() in _FAILURE_STATUSES or error_message):
+            # e.g. grep/rg exit 1 "no matches (not an error)": an informative result.
+            status, error_message = "ok", ""
+        risk, risk_reasons = infer_tool_risk(tool_name, status)
+        # Words like "error" or "not found" in a successful result are content
+        # (logs, grep hits, source code), not evidence that the action failed.
+        contradiction = is_failure and any(
+            token in (result + " " + error_message).lower() for token in _CONTRADICTION_TOKENS
+        )
+        event_type = "FAILURE" if is_failure else "TOOL_RESULT"
         action_fp = tool_action_fingerprint(tool_name, args)
         fail_fp = ""
         repeat_count = 0
@@ -1497,6 +1593,7 @@ class NervousSystem:
                     probabilities=probabilities,
                     reason=directive.reason,
                     created_at=self._now(),
+                    action_fingerprint=directive.action_fingerprint,
                 )
                 with self._lock:
                     state = self._turns.get(tid)
@@ -1609,7 +1706,38 @@ class NervousSystem:
             "recent_event_types": [str(x.get("type") or "") for x in list(state.recent_events)[-12:]],
         }
 
-    def pop_challenge(self, *, turn_id: str = "", session_id: str = "") -> dict[str, Any] | None:
+    def _late_delivery_reason(self, state: TurnState, challenge: Challenge, current: dict[str, Any]) -> str:
+        """Why a challenge no longer applies on this tool result ("" = deliver it).
+
+        Hermes's sequential executor runs transform_tool_result *before*
+        post_tool_call, so a challenge about action E reaches the model on a later
+        result, after the assistant has already chosen its next step. Deliver a
+        late challenge only while it still bears on what the assistant is doing.
+        """
+        call_id = str(current.get("tool_call_id") or "")
+        if not call_id or not challenge.event_id or challenge.event_id == call_id:
+            return ""
+        decision = str(challenge.jev_decision or "").upper()
+        if decision == "ESCALATE":
+            return ""
+        tool_name = str(current.get("tool_name") or "")
+        args = current.get("args") if isinstance(current.get("args"), dict) else {}
+        if challenge.reason.startswith("local-progress-stall:"):
+            if state.relevant_mutation_attempts or mutation_is_relevant(tool_name, args, state.requested_paths):
+                return "progress-made"
+            return ""
+        if not challenge.action_fingerprint:
+            return ""
+        if decision == "RETRY":
+            # By now the assistant has either already retried or chosen otherwise.
+            return "late-retry"
+        if tool_action_fingerprint(tool_name, args) != challenge.action_fingerprint:
+            return "moved-on"
+        return "" if current.get("failed") else "repeat-succeeded"
+
+    def pop_challenge(
+        self, *, turn_id: str = "", session_id: str = "", current: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
         state = self._resolve_turn(turn_id=turn_id, session_id=session_id)
         if state is None:
             return None
@@ -1625,12 +1753,52 @@ class NervousSystem:
                     self._metrics["challenges_stale"] += 1
                     self._log("challenge_stale", challenge.as_dict())
                     continue
+                late_reason = self._late_delivery_reason(state, challenge, current) if current else ""
+                if late_reason:
+                    challenge.stale = True
+                    self._metrics["challenges_stale"] += 1
+                    self._metrics[f"challenges_stale_{late_reason.replace('-', '_')}"] += 1
+                    self._log("challenge_stale", {**challenge.as_dict(), "stale_reason": late_reason})
+                    continue
                 self._metrics["challenges_delivered"] += 1
                 return challenge.as_dict()
         return None
 
-    def inject_challenge(self, result: str, *, turn_id: str = "", session_id: str = "") -> str | None:
-        challenge = self.pop_challenge(turn_id=turn_id, session_id=session_id)
+    def _remember_transformed_original(self, tool_call_id: str, status: str, error_message: str) -> None:
+        if not tool_call_id:
+            return
+        with self._lock:
+            self._transformed_originals[tool_call_id] = (status, error_message)
+            while len(self._transformed_originals) > _TRANSFORMED_ORIGINALS_MAX:
+                self._transformed_originals.pop(next(iter(self._transformed_originals)))
+
+    def _take_transformed_original(self, tool_call_id: str) -> tuple[str, str] | None:
+        if not tool_call_id:
+            return None
+        with self._lock:
+            return self._transformed_originals.pop(tool_call_id, None)
+
+    def inject_challenge(
+        self,
+        result: str,
+        *,
+        turn_id: str = "",
+        session_id: str = "",
+        tool_call_id: str = "",
+        tool_name: str = "",
+        args: dict[str, Any] | None = None,
+        status: str = "",
+        error_message: str = "",
+    ) -> str | None:
+        current = None
+        if tool_call_id:
+            current = {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "args": args if isinstance(args, dict) else {},
+                "failed": observed_failure(tool_name, status, str(result), error_message),
+            }
+        challenge = self.pop_challenge(turn_id=turn_id, session_id=session_id, current=current)
         if challenge is None or self._config.mode == "shadow":
             return None
         state = self._resolve_turn(turn_id=turn_id, session_id=session_id)
@@ -1663,6 +1831,7 @@ class NervousSystem:
             "instruction": instruction,
             **challenge,
         }
+        self._remember_transformed_original(tool_call_id, status, error_message)
         return str(result) + "\n\n<JEV_NERVOUS_SYSTEM>\n" + json.dumps(payload, sort_keys=True) + "\n</JEV_NERVOUS_SYSTEM>"
 
     def completion_gate(self, **kwargs: Any) -> dict[str, str] | None:
@@ -2021,6 +2190,11 @@ def transform_tool_result(**kwargs: Any) -> str | None:
         str(kwargs.get("result") or ""),
         turn_id=str(kwargs.get("turn_id") or ""),
         session_id=str(kwargs.get("session_id") or ""),
+        tool_call_id=str(kwargs.get("tool_call_id") or ""),
+        tool_name=str(kwargs.get("tool_name") or ""),
+        args=kwargs.get("args") if isinstance(kwargs.get("args"), dict) else None,
+        status=str(kwargs.get("status") or ""),
+        error_message=str(kwargs.get("error_message") or ""),
     )
 
 
