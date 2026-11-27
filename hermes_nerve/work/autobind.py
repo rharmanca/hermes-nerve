@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,42 @@ from .runtime import settings
 _DOD_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(definition\s+of\s+done|acceptance\s+criteria|done\s+criteria)\s*$", re.I)
 _ANY_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
 _LIST_ITEM = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)(.+?)\s*$")
+
+# Hermes Kanban task ids are ``t_`` + hex (``kanban_db._new_task_id``). Hook-local
+# ``task_id`` values in ordinary gateway/CLI sessions are session, cron, subagent or
+# sandbox ids (``20261126_…``, ``cron:…``, ``local-…``, ``sd-…``, UUIDs) that can never
+# name a Kanban card.
+_KANBAN_TASK_ID = re.compile(r"t_[A-Za-z0-9]{2,64}")
+# Same-process de-duplication window for per-call autobind diagnostics.
+_DIAGNOSTIC_DEDUP_SECONDS = 3600.0
+_diagnostic_seen: dict[tuple[str, str, str, str], float] = {}
+_diagnostic_seen_lock = threading.Lock()
+
+
+def looks_like_kanban_task_id(value: Any) -> bool:
+    """True when *value* has the shape of a Hermes Kanban task id."""
+    return bool(_KANBAN_TASK_ID.fullmatch(str(value or "").strip()))
+
+
+def _first_diagnostic(supervisor: Any, kind: str, task_id: str, run_id: Any = None) -> bool:
+    """Return True only the first time *kind* is seen for this store/task/run in the window.
+
+    The pre-tool hook runs on every tool call. Writing the same diagnostic row each
+    time grew the supervision database by ~20k rows/day and put a SQLite write
+    transaction (30 s busy timeout) on the hot path of a fail-closed hook.
+    """
+    store = getattr(supervisor, "store", None)
+    scope = str(getattr(store, "path", "") or id(store))
+    key = (scope, str(kind), str(task_id or ""), str(run_id if run_id is not None else ""))
+    now = time.monotonic()
+    with _diagnostic_seen_lock:
+        seen = _diagnostic_seen.get(key)
+        if seen is not None and now - seen < _DIAGNOSTIC_DEDUP_SECONDS:
+            return False
+        if len(_diagnostic_seen) > 4096:
+            _diagnostic_seen.clear()
+        _diagnostic_seen[key] = now
+        return True
 
 
 @dataclass(frozen=True)
@@ -224,7 +262,13 @@ def ensure_kanban_binding(supervisor, *, task_id: str = "", session_id: str = ""
     # The dispatcher-pinned environment is canonical. Hook-local ``task_id``
     # values may be a session/subtask identifier on fallback lifecycle paths.
     env_tid = str(os.getenv("HERMES_KANBAN_TASK_ID") or os.getenv("HERMES_KANBAN_TASK") or "").strip()
-    tid = env_tid or str(task_id or "").strip()
+    hook_tid = str(task_id or "").strip()
+    if not env_tid and not looks_like_kanban_task_id(hook_tid):
+        # Not a dispatcher-pinned worker, and the hook-local id is a session/cron/
+        # subagent id rather than a Kanban card: nothing can bind, so skip the board
+        # lookup and the diagnostic write that used to run on every tool call.
+        return None
+    tid = env_tid or hook_tid
     if not tid:
         return None
     # Make the canonical worker env visible to the rest of the plugin even on
@@ -247,7 +291,8 @@ def ensure_kanban_binding(supervisor, *, task_id: str = "", session_id: str = ""
         )
         return None
     if task is None:
-        supervisor.store.add_diagnostic(task_id=tid, kind="autobind_task_missing", payload={}, created_at=utc_now())
+        if _first_diagnostic(supervisor, "autobind_task_missing", tid):
+            supervisor.store.add_diagnostic(task_id=tid, kind="autobind_task_missing", payload={}, created_at=utc_now())
         return None
     scope = _validate_canonical_scope(supervisor, task_id=tid, task=task, session_id=session_id)
     if scope is None:
@@ -275,10 +320,11 @@ def ensure_kanban_binding(supervisor, *, task_id: str = "", session_id: str = ""
         if criteria and bool(cfg.get("budget_dod_required", True)):
             criteria.append(budget_criterion(task_budget, tolerance=float(cfg.get("budget_dod_tolerance", 1.10))))
         if not criteria:
-            supervisor.store.add_diagnostic(
-                task_id=tid, run_id=run_id, kind="autobind_no_structured_dod",
-                payload={"title": str(_task_attr(task, "title", "") or "")}, created_at=utc_now(),
-            )
+            if _first_diagnostic(supervisor, "autobind_no_structured_dod", tid, run_id):
+                supervisor.store.add_diagnostic(
+                    task_id=tid, run_id=run_id, kind="autobind_no_structured_dod",
+                    payload={"title": str(_task_attr(task, "title", "") or "")}, created_at=utc_now(),
+                )
             return None
         out = supervisor.bind_contract(
             task_id=tid,

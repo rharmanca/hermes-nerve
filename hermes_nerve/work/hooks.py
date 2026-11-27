@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any
 
-from .autobind import ensure_kanban_binding
+from .autobind import ensure_kanban_binding, looks_like_kanban_task_id
 from .deterministic import canonical_completion_summary, observe_test_result
 from .runtime import dispatch_tool, enabled, reviewer, settings, supervisor, tool_dispatcher_available
 from .router import recent_failure_fingerprints, should_call_provider
@@ -371,8 +371,11 @@ def _identity(task_id: str | None = None, *, session_id: str = ""):
     # lifecycle paths pass a session/subtask id in ``task_id``; treating that as
     # canonical creates noisy ``autobind_task_missing`` rows and can detach the
     # completion audit from the owning run.
-    tid = str(os.getenv("HERMES_KANBAN_TASK_ID") or os.getenv("HERMES_KANBAN_TASK") or task_id or "").strip()
-    if tid:
+    env_tid = str(os.getenv("HERMES_KANBAN_TASK_ID") or os.getenv("HERMES_KANBAN_TASK") or "").strip()
+    tid = env_tid or str(task_id or "").strip()
+    # Ordinary (non-worker) sessions pass session/cron/subagent ids here; they can
+    # never have a bound run, so do not open the supervision DB on every tool call.
+    if tid and (env_tid or looks_like_kanban_task_id(tid)):
         try:
             return supervisor().store.current_identity(tid)
         except Exception:
