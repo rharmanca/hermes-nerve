@@ -125,6 +125,32 @@ SCRATCH_NAMES = {
 }
 
 
+# In a session shared by several people Hermes prefixes each message with the
+# speaker, "[Name] text" (gateway/session.py; the name is stripped of "[", "]"
+# and newlines). The tag says who spoke; the obligation is in the text after it.
+_SENDER_TAG_RE = re.compile(r"\A\[[^\[\]\r\n]{1,200}\] (?=\S)")
+
+
+def _without_sender_tag(text: str) -> str:
+    match = _SENDER_TAG_RE.match(text)
+    return text[match.end():] if match else text
+
+
+# A native background-process completion (tools/process_registry_notifications.py),
+# casefolded: the output may span lines and the receipt closes with "]" on its own line.
+_BACKGROUND_RECEIPT = (
+    r"\[important: background process proc_[0-9a-f]+ "
+    r"(?:completed normally|exited) \(exit code -?\d+(?:, [^\r\n)]+)?\)\.\r?\n"
+    r"command: [^\r\n]+\r?\noutput:\r?\n(?:[\s\S]*\r?\n)?\]"
+)
+_FOLDED_RECEIPTS_HEADER_RE = re.compile(
+    r"\[important: \d+ background process results arrived while this session was busy\. "
+    r"treat them as one batch and give one consolidated response; preserve failures and "
+    r"actionable results\.\]\s*"
+)
+_RECEIPT_BREAK_RE = re.compile(r"\r?\n[ \t]*\r?\n(?=\[important: background process proc_[0-9a-f]+ )")
+
+
 def harness_instructions_message(user_message: str) -> bool:
     """True when the "user message" is really an agent harness instruction file.
 
@@ -132,6 +158,12 @@ def harness_instructions_message(user_message: str) -> bool:
     verbatim as the prompt. That text describes process, not a task, so any
     change/verify obligation derived from it is unsatisfiable by construction.
     """
+    raw = str(user_message or "")
+    untagged = _without_sender_tag(raw)
+    return _harness_instructions_text(raw) or (untagged is not raw and _harness_instructions_text(untagged))
+
+
+def _harness_instructions_text(user_message: str) -> bool:
     text = str(user_message or "").casefold()
     if not text:
         return False
@@ -150,13 +182,18 @@ def harness_instructions_message(user_message: str) -> bool:
     # Native terminal completions also quote implementation prompts. Match the
     # entire runtime envelope, not a generic phrase or a quoted owner message.
     # Extra owner instructions before/after the receipt keep the ordinary guard.
-    if re.fullmatch(
-        r"\[important: background process proc_[0-9a-f]+ "
-        r"(?:completed normally|exited) \(exit code -?\d+(?:, [^\r\n)]+)?\)\.\r?\n"
-        r"command: [^\r\n]+\r?\noutput:\r?\n(?:[\s\S]*\r?\n)?\]\r?\n\s*"
-        + re.escape(internal_notice), text.strip()
-    ):
+    stripped = text.strip()
+    if re.fullmatch(_BACKGROUND_RECEIPT + r"\r?\n\s*" + re.escape(internal_notice), stripped):
         return True
+    # Completions that arrive while the session is busy are folded into one turn
+    # (gateway/session_automation.py::_fold_completion): a fixed header, the
+    # receipts, then the footer. Every part must be an exact receipt.
+    if stripped.endswith(internal_notice):
+        folded = _FOLDED_RECEIPTS_HEADER_RE.match(stripped)
+        if folded:
+            receipts = _RECEIPT_BREAK_RE.split(stripped[folded.end():-len(internal_notice)].strip())
+            if all(re.fullmatch(_BACKGROUND_RECEIPT, receipt.strip()) for receipt in receipts):
+                return True
     return any(marker in text for marker in HARNESS_INSTRUCTION_MARKERS)
 
 
@@ -173,7 +210,7 @@ def harness_instructions_message(user_message: str) -> bool:
 #   1. An explicit read-only marker must be present.
 #   2. The message must not carry an imperative change verb aimed at the work
 #      ("fix the client", "update the defaults"), which signals real mutation work.
-READ_ONLY_MARKERS = (
+_STATED_READ_ONLY_MARKERS = (
     "read-only",
     "read only",
     "readonly",
@@ -191,6 +228,21 @@ READ_ONLY_MARKERS = (
     "do not restart",
     "no restarts",
     "no delegation",
+)
+READ_ONLY_MARKERS = _STATED_READ_ONLY_MARKERS + (
+    # Whole-turn prohibitions. Scoped ones ("don't change anything else") also
+    # contain these substrings; they stay guarded because the same message
+    # carries an imperative change ("fix the client but don't change anything
+    # else"), which disqualifies the exemption below.
+    "don't change anything",
+    "don’t change anything",
+    "do not change anything",
+    "change nothing",
+    "make no changes",
+    "don't make any changes",
+    "do not make any changes",
+    "don't touch anything",
+    "do not touch anything",
 )
 
 # Imperative mutation intent: the verb is the task, not a noun in prose.
@@ -231,30 +283,285 @@ def read_only_audit_message(user_message: str) -> bool:
         return False
     # Negated change verbs ("do not modify", "no configuration changes") are
     # prohibitions, not instructions, so they must not disqualify the exemption.
-    residual = _NEGATED_CHANGE_RE.sub(" ", text)
+    # Names, commands and prohibition lists are not instructions either.
+    residual = _NEGATED_CHANGE_RE.sub(" ", _instruction_prose(text))
     if IMPERATIVE_CHANGE_RE.search(residual):
         return False
     return True
+
+
+# --- What the owner actually asked for ---------------------------------------
+#
+# Hermes delivers several machine-built turns in the user role. Scanning them
+# whole derives obligations from text nobody asked for: a skill body is full of
+# "update"/"fix"/"test", the cron preamble says "NEVER create or update a cron
+# job", and a Kanban or delegation receipt quotes the worker's original
+# assignment. The progress guard then demands a mutation the turn was never
+# asked to make, and warns about a "stall" on every read-only cron, oversight
+# run, audit and receipt.
+#
+# The shapes below mirror the builders in Hermes (session_rules/turns.py,
+# agent/skill_commands.py, cron/scheduler_prompt.py,
+# tools/process_registry_notifications.py, gateway/session_automation.py,
+# hermes_cli/kanban_db_context.py and the kanban.notify locale string).
+# Each is anchored on exact generated wording, never on loose phrases, so an
+# owner who merely mentions a skill, a cron job or a delegation keeps the
+# ordinary guard. An unrecognised shape is returned unchanged (the old
+# behaviour), so a Hermes format change can only make the guard noisier, never
+# blind.
+_SKILL_INVOCATION_PREFIX = "[IMPORTANT: The user has invoked the "
+_SKILL_SINGLE_MARKER = "The full skill content is loaded below.]"
+_SKILL_SINGLE_INSTRUCTION = "The user has provided the following instruction alongside the skill invocation: "
+_SKILL_RUNTIME_NOTE = "\n\n[Runtime note:"
+_SKILL_BUNDLE_MARKER = " skill bundle,"
+_SKILL_BUNDLE_INSTRUCTION = "\nUser instruction: "
+_SKILL_BUNDLE_FIRST_BLOCK = "\n\n[Loaded as part of the "
+_SKILL_AUTO_LOAD_HEADER_RE = re.compile(
+    r'\[IMPORTANT: The "[^"\r\n]*" skill is auto-loaded\. Follow its instructions for this session\.\]'
+)
+_SKILL_DIR_NOTE_END = "then run them with the terminal tool using the absolute path."
+_SKILL_TRAILING_BLOCKS = (
+    ("[Skill config (", "\n]"),
+    ("[Skill setup note: ", "]\n\n"),
+    ("[This skill has supporting files", "/scripts/foo.js`)."),
+)
+_CRON_HINT_START = "[IMPORTANT: You are running as a scheduled cron job."
+_CRON_HINT_END = "as context for this run, not as a request to schedule another job.]"
+# Runtime receipts: the generated header line plus the generated sentence that
+# follows it. The INTERNAL NOTIFICATION footer is not required: only some
+# delivery paths add it, and the receipts seen in practice lack it.
+_RUNTIME_RECEIPT_RE = re.compile(
+    r"\A\s*(?:"
+    r"\[kanban\] Task \S+ [^\r\n]+\.\r?\nTitle: [^\r\n]*\r?\nAssignee: "
+    r"|\[ASYNC DELEGATION TASK FAILED — deleg_[\w-]+, task \d+/\d+\]\r?\n"
+    r"One subagent in a background fan-out you dispatched has failed"
+    r"|\[ASYNC DELEGATION BATCH COMPLETE — deleg_[\w-]+\]\r?\n"
+    r"A background fan-out unit you dispatched earlier"
+    r"|\[ASYNC DELEGATION COMPLETE — deleg_[\w-]+\]\r?\n"
+    r"A background subagent you dispatched earlier has finished\."
+    r")"
+)
+# A Kanban worker context (hermes_cli/kanban_db_context.py::build_worker_context).
+# It is the worker's assignment, so it is kept whole and keeps the original
+# whole-message rule (see change_required).
+_KANBAN_WORKER_CONTEXT_RE = re.compile(r"\A# Kanban task t_[0-9a-f]+: ")
+
+
+def _skill_typed_instruction(text: str) -> str:
+    """The owner's text from a skill-scaffolded turn; ``""`` for a bare invocation."""
+    if _SKILL_AUTO_LOAD_HEADER_RE.match(text):
+        end = text.rfind(_SKILL_DIR_NOTE_END)
+        if end < 0:
+            return text
+        tail = text[end + len(_SKILL_DIR_NOTE_END):].lstrip()
+        while True:
+            block = next((stop for start, stop in _SKILL_TRAILING_BLOCKS if tail.startswith(start)), None)
+            if block is None:
+                return tail.strip()
+            cut = tail.find(block)
+            tail = tail[cut + len(block):].lstrip() if cut >= 0 else ""
+    if not text.startswith(_SKILL_INVOCATION_PREFIX):
+        return text
+    first_line = text.split("\n", 1)[0]
+    if _SKILL_BUNDLE_MARKER in first_line:
+        start = text.find(_SKILL_BUNDLE_INSTRUCTION)
+        if start < 0:
+            return ""
+        return text[start + len(_SKILL_BUNDLE_INSTRUCTION):].split(_SKILL_BUNDLE_FIRST_BLOCK, 1)[0].strip()
+    if _SKILL_SINGLE_MARKER in first_line:
+        # The skill body may quote the marker; the owner's text follows the LAST one.
+        start = text.rfind(_SKILL_SINGLE_INSTRUCTION)
+        if start < 0:
+            return ""
+        return text[start + len(_SKILL_SINGLE_INSTRUCTION):].split(_SKILL_RUNTIME_NOTE, 1)[0].strip()
+    return text
+
+
+def owner_instruction(user_message: str) -> str:
+    """The part of a user-role turn that states what the owner asked for.
+
+    Runtime receipts yield ``""`` (they report on work, they do not assign it);
+    skill scaffolds yield only the text typed alongside the skill; a cron run
+    drops the scheduler preamble and keeps the job's own prompt; a shared
+    session's "[Name] " speaker tag is dropped. Other messages, including a
+    Kanban worker context, are returned unchanged.
+    """
+    text = str(user_message or "")
+    if _RUNTIME_RECEIPT_RE.match(text):
+        return ""
+    if _KANBAN_WORKER_CONTEXT_RE.match(text):
+        return text
+    # Strip the speaker tag only after the raw receipt check: "[kanban] Task ..."
+    # has the same shape as a tag.
+    text = _without_sender_tag(text)
+    if _RUNTIME_RECEIPT_RE.match(text):
+        return ""
+    text = _skill_typed_instruction(text)
+    stripped = text.lstrip()
+    if stripped.startswith(_CRON_HINT_START):
+        end = stripped.find(_CRON_HINT_END)
+        if end >= 0:
+            text = stripped[end + len(_CRON_HINT_END):].strip()
+    return text
+
+
+# Text that names, quotes or forbids a change rather than asking for one. It is
+# removed before looking for a change verb:
+#   * code spans and fences: commands, logs and identifiers, not prose;
+#   * package/CLI subcommands ("hermes update --check"): not a file mutation the
+#     guard could ever observe;
+#   * paths and joined identifiers ("hermes-webui-update", "KEEP-AS-PATCH",
+#     "fix_tests.py"), except plain "word/word" alternatives ("fix/update");
+#   * prohibition lists ("Never: ... change config ...");
+#   * negated and descriptive verbs ("never update", "didn't fix", "what it was
+#     trying to fix").
+_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\r\n]*`")
+_CLI_SUBCOMMAND_RE = re.compile(
+    r"\b(?:hermes|apt|apt-get|brew|npm|pnpm|yarn|pip|pip3|uv|poetry|conda|rustup|snap|flatpak|gem|composer)"
+    r"\s+(?:update|upgrade|patch|edit|change)\b",
+    re.IGNORECASE,
+)
+_JOINED_TOKEN_RE = re.compile(r"(?:~|\.{1,2})?/?[A-Za-z0-9]+(?:[-_./\\][A-Za-z0-9]+)+/?")
+_PLAIN_ALTERNATIVES_RE = re.compile(r"[A-Za-z]+(?:/[A-Za-z]+)+")
+# A prohibition heading opens a line or follows a sentence end; the rest of the
+# line is the list ("5. Never: ...", "Review it. **Do not:** edit ...").
+_PROHIBITION_HEAD_RE = re.compile(
+    r"(?:^|(?<=[.!?;])\s)\s*(?:(?:[>*•-]|\d+[.)])\s*)*(?:\*\*)?"
+    r"(?:never|do not|don't|don’t|must not|forbidden|prohibited|not allowed|avoid|off-limits)"
+    r"(?:\*\*)?\s*:(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+# "Don't change anything yet" / "make no changes until I approve": the turn is
+# for planning, so steps the plan describes ("rewrite it as the smallest diff")
+# are not this turn's work. Only the deferred, whole-turn form counts; "don't
+# change anything else" stays an ordinary scoped prohibition.
+_DEFERRED_CHANGES_RE = re.compile(
+    r"\b(?:(?:do\s+not|don[’']?t)\s+(?:change|modify|edit|touch)\s+anything"
+    r"|(?:do\s+not|don[’']?t)\s+make\s+(?:any\s+)?changes|make\s+no\s+changes)"
+    r"\s+(?:just\s+)?(?:yet|until|for\s+now)\b",
+    re.IGNORECASE,
+)
+# A Markdown heading that is only a prohibition ("## Not allowed on this card",
+# "## Non-goals / must not") opens a section of prohibitions that runs to the
+# next heading. Extra words ("## Do not forget") make it an ordinary heading.
+_MARKDOWN_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
+_PROHIBITION_SECTION_RE = re.compile(
+    r"^\s{0,3}#{1,6}\s+(?:\*\*)?"
+    r"(?:not allowed|must not|do not|don't|don’t|never|non-goals|out of scope|forbidden|prohibited|off-limits)"
+    r"(?:\s*/\s*(?:must not|not allowed|do not))?(?:\s+(?:on|for|in)\s+this\s+\w+)?"
+    r"(?:\*\*)?\s*:?\s*$",
+    re.IGNORECASE,
+)
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+_TIGHT_NEGATION_RE = re.compile(
+    rf"(?:\b(?:never|not|no|nor|without|cannot)\b|n[’']t\b|\bno\s+need\s+to\b)"
+    rf"\s+(?:(?:yet|ever|again|even|just|actually|really|need\s+to|have\s+to|try\s+to)\s+)*"
+    rf"(?:{_CHANGE_WORDS})\b"
+    rf"|\b(?:trying|tried|attempting|attempted|meant|intended)\s+to\s+(?:{_CHANGE_WORDS})\b",
+    re.IGNORECASE,
+)
+
+
+def _drop_joined_token(match: re.Match[str]) -> str:
+    token = match.group(0)
+    return token if _PLAIN_ALTERNATIVES_RE.fullmatch(token) else " "
+
+
+def _drop_prohibition_lists(text: str) -> str:
+    kept: list[str] = []
+    in_list = False
+    in_section = False
+    for line in text.splitlines():
+        if _MARKDOWN_HEADING_RE.match(line):
+            in_section = bool(_PROHIBITION_SECTION_RE.match(line))
+        if in_section:
+            continue
+        head = _PROHIBITION_HEAD_RE.search(line)
+        if head:
+            kept.append(line[:head.start()])
+            # "Never:" alone introduces a bullet list; "Never: a, b" is the list.
+            in_list = not head.group("rest").strip()
+            continue
+        if in_list and _BULLET_LINE_RE.match(line):
+            continue
+        in_list = False
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _instruction_prose(text: str) -> str:
+    text = _CODE_SPAN_RE.sub(" ", text)
+    # Before joined tokens go, so "## Non-goals / must not" is still a heading.
+    text = _drop_prohibition_lists(text)
+    text = _CLI_SUBCOMMAND_RE.sub(" ", text)
+    text = _JOINED_TOKEN_RE.sub(_drop_joined_token, text)
+    return _TIGHT_NEGATION_RE.sub(" ", text)
+
+
+_CLAUSE_OPENERS = frozenset(".!?:;\"'“‘([{-*•>#|—–")
+_CLAUSE_LEAD_WORD_RE = re.compile(
+    r"\b(?:please|pls|kindly|then|and|also|now|first|next|finally|just|so|or)\s*$", re.IGNORECASE
+)
+
+
+def _opens_clause(text: str, start: int) -> bool:
+    i = start - 1
+    while i >= 0 and text[i].isspace():
+        if text[i] == "\n":
+            return True
+        i -= 1
+    if i < 0 or text[i] in _CLAUSE_OPENERS:
+        return True
+    if text[i] == ")" and i > 0 and text[i - 1].isdigit():
+        return True
+    return bool(_CLAUSE_LEAD_WORD_RE.search(text[max(0, i - 11):i + 1]))
+
+
+def _is_change_instruction(text: str, match: re.Match[str]) -> bool:
+    # A capitalised change word mid-sentence is a name ("Patch Springfield", "the
+    # Edit menu", "on PATCH requests"); an imperative is lower-case or opens a
+    # clause ("Update the docs", "then update the docs", "- Fix the client").
+    return not match.group(0)[0].isupper() or _opens_clause(text, match.start())
+
+
+def _whole_message_change_required(message: str) -> bool:
+    """The original rule: any change verb in the message, unless it states it is read-only."""
+    text = message.casefold()
+    if any(marker in text for marker in _STATED_READ_ONLY_MARKERS) and not IMPERATIVE_CHANGE_RE.search(
+        _NEGATED_CHANGE_RE.sub(" ", text)
+    ):
+        return False
+    return bool(CHANGE_REQUIRED_RE.search(_NOUN_CHANGE_RE.sub(" ", message)))
 
 
 def change_required(user_message: str) -> bool:
     message = str(user_message or "")
     if harness_instructions_message(message):
         return False
-    if read_only_audit_message(message):
+    # Kanban cards are long, agent-written assignments: their bodies mention
+    # "read-only" in passing and ask for work in words such as "build" or
+    # "install". Replayed against two weeks of cards, the narrowing below
+    # removed the guard from many that asked for real changes, and none of the
+    # audited wrong stall warnings came from one, so they keep the original rule.
+    if _KANBAN_WORKER_CONTEXT_RE.match(message):
+        return _whole_message_change_required(message)
+    instruction = owner_instruction(message)
+    if not instruction.strip():
+        return False
+    if read_only_audit_message(instruction) or _DEFERRED_CHANGES_RE.search(instruction):
         return False
     # Strip determiner-noun readings ("the update", "a fix") before testing for a
     # change verb, so prose that merely mentions an update is not mistaken for an
     # instruction to make one.
-    residual = _NOUN_CHANGE_RE.sub(" ", message)
-    return bool(CHANGE_REQUIRED_RE.search(residual))
+    residual = _NOUN_CHANGE_RE.sub(" ", _instruction_prose(instruction))
+    return any(_is_change_instruction(residual, match) for match in CHANGE_REQUIRED_RE.finditer(residual))
 
 
 def verification_required(user_message: str) -> bool:
     message = str(user_message or "")
     if harness_instructions_message(message):
         return False
-    return bool(VERIFY_REQUIRED_RE.search(message))
+    return bool(VERIFY_REQUIRED_RE.search(owner_instruction(message)))
 
 
 def is_harness_path(path: str) -> bool:
@@ -282,8 +589,12 @@ def looks_like_api_field(path: str) -> bool:
 
 
 def requested_paths(user_message: str) -> tuple[str, ...]:
+    if harness_instructions_message(str(user_message or "")):
+        return ()
     seen: list[str] = []
-    cleaned = str(user_message or "")
+    # Paths quoted by a skill body, cron preamble or runtime receipt are not
+    # targets the owner asked to change.
+    cleaned = owner_instruction(user_message)
     # Uploaded instruction documents are inputs, not output edit targets.
     # Strip only transport-envelope lines; keep explicit paths in the task body.
     attachment_header = r"(?m)^\[The user sent a text document: [^\r\n]*\]\r?$"
